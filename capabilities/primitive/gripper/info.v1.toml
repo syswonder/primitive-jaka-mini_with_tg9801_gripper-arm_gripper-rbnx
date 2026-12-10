@@ -1,0 +1,10 @@
+# Local definition of the standard gripper metadata contract.
+[contract]
+id = "robonix/primitive/gripper/info"
+version = "1"
+kind = "primitive"
+idl = "gripper/srv/GetGripperInfo.srv"
+description = "Static gripper metadata: width range and supported command forms."
+
+[mode]
+type = "rpc"
