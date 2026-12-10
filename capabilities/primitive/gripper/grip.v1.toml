@@ -1,0 +1,10 @@
+# Local definition of the standard adaptive grip contract.
+[contract]
+id = "robonix/primitive/gripper/grip"
+version = "1"
+kind = "primitive"
+idl = "gripper/srv/Grip.srv"
+description = "Close adaptively; observe gripper/state for contact and opening."
+
+[mode]
+type = "rpc"

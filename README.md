@@ -2,8 +2,12 @@
 
 Robonix arm primitive for the fixed-base **JAKA Mini** 6-DOF arm with a
 **TG-9801** adaptive gripper (end RS485 channel), driven over TCP by the
-vendor jkrc SDK. Implements the standard `robonix/primitive/arm/*` and
-`robonix/primitive/gripper/*` contracts from one provider:
+vendor jkrc SDK. One provider implements the standard
+`robonix/primitive/arm/*` and `robonix/primitive/gripper/*` contracts:
+ROS 2 topics/services for streaming and teleop, and MCP tools for the
+pick stack.
+
+## ROS 2 contracts
 
 | contract | dir | topic | notes |
 |---|---|---|---|
@@ -16,6 +20,29 @@ vendor jkrc SDK. Implements the standard `robonix/primitive/arm/*` and
 | `robonix/primitive/gripper/grip` | rpc | `/jaka/gripper/grip` | `Grip`: adaptive close |
 | `robonix/primitive/gripper/open` | rpc | `/jaka/gripper/open` | `Open`: drive to the open endpoint |
 
+## MCP contracts (pick stack)
+
+| contract | notes |
+|---|---|
+| `robonix/primitive/arm/state_snapshot` | measured pose, joints, readiness, faults and motion state |
+| `robonix/primitive/arm/arm_capabilities` | static capabilities; poses use the controller base frame (`base`) |
+| `robonix/primitive/arm/check_pose` | controller IK + joint-limit check, no motion |
+| `robonix/primitive/arm/native_move_pose` | synchronous Cartesian move (`free` / `linear`); returns `{run_id, state}` |
+| `robonix/primitive/arm/native_move_joints` | synchronous joint move; returns `{run_id, state}` |
+| `robonix/primitive/arm/native_motion_status` | terminal state of a stored `run_id` |
+| `robonix/primitive/arm/stop_motion` | abort + measured stillness |
+| `robonix/primitive/arm/ensure_enabled` | one enable request + measured enabled/ready |
+| `robonix/primitive/gripper/state_snapshot` | on-demand measured opening, holding and motion state |
+| `robonix/primitive/gripper/info` | same contract id as the ROS 2 service, served over MCP |
+| `robonix/primitive/gripper/grip` | same contract id as the ROS 2 service, served over MCP |
+| `robonix/primitive/gripper/open` | same contract id as the ROS 2 service, served over MCP |
+
+Moves are executed synchronously inside the MCP call: the run is complete
+when `native_move_*` returns, and `native_motion_status` reports the stored
+terminal state. The two `state_snapshot` contracts share one MCP tool name:
+it returns the union of arm and gripper fields, so either consumer reads its
+own keys; `holding` is true for the device's holding **or** slipping state.
+
 `gripper/move` and `gripper/stop` are deliberately not declared — the
 TG-9801 has neither a verified absolute-width command nor a halt command.
 `gripper_joint` stays in the arm joint stream as a compatibility view for the
@@ -27,11 +54,14 @@ Frames, units and command semantics are documented in
 
 ## Safety gate
 
-Motion commands (`joint_command` / `pos_command`, and the gripper `grip` /
-`open` services) are **rejected** while config `motion_enabled` is false (the
-default) — only feedback streams. Boot read-only first, verify feedback and
-estop, then enable motion in the deploy manifest. See the staged acceptance
-flow in the deploy repo (`robot-jaka-mini_with_tg9801_gripper`).
+Motion commands (`joint_command` / `pos_command`, the `native_move_*` MCP
+tools, and the gripper `grip` / `open` services and tools) are **rejected**
+while config `motion_enabled` is false (the default) — only feedback,
+metadata (`gripper/info`, `arm_capabilities`, `check_pose`) and the
+`stop_motion` / `ensure_enabled` tools remain available. Boot read-only
+first, verify feedback and estop, then enable motion in the deploy manifest.
+See the staged acceptance flow in the deploy repo
+(`robot-jaka-mini_with_tg9801_gripper`).
 
 ## JAKA SDK binaries
 

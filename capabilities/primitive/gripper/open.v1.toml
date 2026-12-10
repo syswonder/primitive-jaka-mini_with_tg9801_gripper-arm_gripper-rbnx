@@ -1,0 +1,10 @@
+# Local definition of the standard gripper open contract.
+[contract]
+id = "robonix/primitive/gripper/open"
+version = "1"
+kind = "primitive"
+idl = "gripper/srv/Open.srv"
+description = "Open to the configured endpoint; observe gripper/state."
+
+[mode]
+type = "rpc"

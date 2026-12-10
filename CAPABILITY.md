@@ -37,9 +37,33 @@ end RS485 channel. Provider ID is the deploy instance `name` (default
 | `robonix/primitive/arm/joint_command` | in | `/jaka/joint_command` | **position-only write**; `velocity/effort` ignored, speed comes from config |
 | `robonix/primitive/arm/pos_command` | in | `/jaka/pos_command` | IK on provider: linear move, falls back to controller IK + joint move |
 | `robonix/primitive/gripper/state` | out | `/jaka/gripper/state` | `GripperState`; one message per acquisition round (~0.3 Hz) |
-| `robonix/primitive/gripper/info` | rpc | `/jaka/gripper/info` | `GetGripperInfo`; static metadata |
-| `robonix/primitive/gripper/grip` | rpc | `/jaka/gripper/grip` | `Grip`; adaptive close |
-| `robonix/primitive/gripper/open` | rpc | `/jaka/gripper/open` | `Open`; drive to the open endpoint |
+| `robonix/primitive/gripper/state_snapshot` | rpc (MCP) | — | on-demand cached round; same measurements as `gripper/state` |
+| `robonix/primitive/gripper/info` | rpc | `/jaka/gripper/info` | `GetGripperInfo`; static metadata; also served over MCP |
+| `robonix/primitive/gripper/grip` | rpc | `/jaka/gripper/grip` | `Grip`; adaptive close; also served over MCP |
+| `robonix/primitive/gripper/open` | rpc | `/jaka/gripper/open` | `Open`; drive to the open endpoint; also served over MCP |
+
+## Pick-stack arm contracts
+
+These MCP contracts let the generic pick services drive the arm without
+vendor code. Poses are SI, in the controller base frame, reported as `base`.
+
+| contract | payload |
+|---|---|
+| `robonix/primitive/arm/state_snapshot` | `pose`, `joints_rad`, `stationary`, `enabled`, `ready`, `faults` |
+| `robonix/primitive/arm/arm_capabilities` | `frame_id`, `native_pose_move`, `native_linear_move`, `stop`, `ensure_enabled`, `execute_trajectory` |
+| `robonix/primitive/arm/check_pose` | request `{pose}`; controller IK + joint limits, no motion |
+| `robonix/primitive/arm/native_move_pose` | request `{pose, path, speed_scale}`; returns `{run_id, state}` |
+| `robonix/primitive/arm/native_move_joints` | request `{joints_rad, speed_scale}`; returns `{run_id, state}` |
+| `robonix/primitive/arm/native_motion_status` | request `{operation_id}`; returns `{state, message}` |
+| `robonix/primitive/arm/stop_motion` | returns `{stopped}` after `motion_abort` + measured stillness |
+| `robonix/primitive/arm/ensure_enabled` | one `enable_robot` request; returns measured enabled/ready |
+
+Moves are executed synchronously inside the MCP call: the run is complete when
+`native_move_*` returns, and `native_motion_status` reports the stored terminal
+state. `speed_scale` fractions the configured joint / linear speed. Both
+`state_snapshot` contracts share one MCP tool name (the contract leaf); the
+tool returns the union of arm and gripper fields so either consumer reads its
+own keys.
 
 `gripper/move` and `gripper/stop` are **not** declared: the TG-9801 has no
 verified absolute-width command (force-position mode exists in the firmware

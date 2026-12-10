@@ -90,6 +90,7 @@ class JakaDriver:
         self._motion_lock = threading.Lock()
         self._motion_depth = 0
         self._connected = False
+        self._enabled = False
 
     def _begin_motion(self) -> None:
         with self._motion_lock:
@@ -117,7 +118,8 @@ class JakaDriver:
                 raise ConnectionError(f"JAKA login failed ({self._ip}): {ret}")
             self._gripper = JakaGripper(robot=self._rc, rc_lock=self._lock)
             self._gripper.power_on()  # re-arms RS485 channel after power cycle
-            self._rc.enable_robot()
+            enabled = self._rc.enable_robot()
+            self._enabled = bool(enabled and enabled[0] == 0)
             self._gripper.set_target_force(self._gripper_force)
 
             # Cache travel endpoints for opening normalization; controller
@@ -162,6 +164,7 @@ class JakaDriver:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[jaka_arm] disconnect step failed: {exc}", flush=True)
             self._connected = False
+            self._enabled = False
             self._gripper = None
             self._rc = None
             with self._gripper_state_lock:
@@ -176,6 +179,34 @@ class JakaDriver:
                     self._rc.motion_abort()
                 except Exception as exc:  # noqa: BLE001
                     print(f"[jaka_arm] motion_abort failed: {exc}", flush=True)
+
+    def is_enabled(self) -> bool:
+        """Whether this provider last enabled the controller at connect."""
+        with self._lock:
+            return self._connected and self._enabled
+
+    def enable_once(self) -> bool:
+        """Issue one enable request and report its acknowledgement."""
+        with self._lock:
+            if not self._connected:
+                return False
+            ret = self._rc.enable_robot()
+            self._enabled = bool(ret and ret[0] == 0)
+            return self._enabled
+
+    def check_pose(self, pos_m: list[float], rpy_rad: list[float]) -> tuple[bool, str]:
+        """Controller IK + limit check; never moves. Returns (ok, reason)."""
+        if len(pos_m) != 3 or len(rpy_rad) != 3:
+            return False, "pose must be [x, y, z] metres and [rx, ry, rz] radians"
+        if not all(np.isfinite([*pos_m, *rpy_rad])):
+            return False, "pose must be finite"
+        joints = self.get_joint_positions_rad()
+        if joints is None:
+            return False, "no joint feedback from the controller"
+        pose_mm_rpy = [pos_m[0] * 1000, pos_m[1] * 1000, pos_m[2] * 1000, *rpy_rad]
+        if self._solve_ik_deg(pose_mm_rpy, joints) is None:
+            return False, "no IK solution inside the joint limits"
+        return True, ""
 
     # ---------- feedback ----------
 
@@ -227,6 +258,11 @@ class JakaDriver:
         instant.
         """
         return self._acquire_gripper()
+
+    def get_gripper_measurement(self):
+        """Cached (opening_m, device_state, acquired_monotonic) without I/O."""
+        with self._gripper_state_lock:
+            return self._gripper_open_m, self._gripper_state, self._gripper_open_m_mono
 
     def _acquire_gripper(self):
         """Read opening + device state, cache both, return the round result.
@@ -282,11 +318,12 @@ class JakaDriver:
             for a, (lo, hi) in zip(angles_rad, JOINT_LIMITS_DEG, strict=True)
         )
 
-    def move_joints_rad(self, positions_rad: list[float]) -> bool:
+    def move_joints_rad(self, positions_rad: list[float], speed_scale: float = 1.0) -> bool:
         """Start a joint move (non-blocking SDK call) and wait until reached.
 
         State reads keep flowing between polls, so Soma's freshness window is
-        not held up by a long blocking SDK call.
+        not held up by a long blocking SDK call. `speed_scale` is the caller's
+        0..1 fraction of the configured joint speed.
         """
         if len(positions_rad) != JOINT_COUNT:
             raise ValueError(f"expected {JOINT_COUNT} joint positions")
@@ -296,13 +333,13 @@ class JakaDriver:
             print(f"[jaka_arm] joint target out of limits: "
                   f"{[round(np.degrees(a), 1) for a in positions_rad]}", flush=True)
             return False
+        speed = max(self._joint_speed_rad_s * min(max(speed_scale, 0.01), 1.0), 0.01)
         self._begin_motion()
         try:
             with self._lock:
                 if not self._connected:
                     return False
-                ret = self._rc.joint_move(positions_rad, ABS, False,
-                                          self._joint_speed_rad_s)
+                ret = self._rc.joint_move(positions_rad, ABS, False, speed)
                 if ret[0] != 0:
                     print(f"[jaka_arm] joint_move error {ret[0]}", flush=True)
                     return False
@@ -310,17 +347,30 @@ class JakaDriver:
         finally:
             self._end_motion()
 
-    def move_pose(self, pos_m: list[float], rpy_rad: list[float]) -> bool:
+    def move_pose(
+        self,
+        pos_m: list[float],
+        rpy_rad: list[float],
+        speed_scale: float = 1.0,
+    ) -> bool:
         """Cartesian move; on linear failure or singular start, fall back to
         controller-side IK plus a joint move (AIIT hybrid strategy)."""
         self._begin_motion()
         try:
-            return self._move_pose_inner(pos_m, rpy_rad)
+            return self._move_pose_inner(pos_m, rpy_rad, speed_scale)
         finally:
             self._end_motion()
 
-    def _move_pose_inner(self, pos_m: list[float], rpy_rad: list[float]) -> bool:
+    def _move_pose_inner(
+        self,
+        pos_m: list[float],
+        rpy_rad: list[float],
+        speed_scale: float = 1.0,
+    ) -> bool:
         pose = [pos_m[0] * 1000, pos_m[1] * 1000, pos_m[2] * 1000, *rpy_rad]
+        speed_mm_s = max(
+            self._linear_speed_mm_s * min(max(speed_scale, 0.01), 1.0), 1.0
+        )
 
         joints = self.get_joint_positions_rad()
         if joints is None:
@@ -333,7 +383,7 @@ class JakaDriver:
             with self._lock:
                 if not self._connected:
                     return False
-                ret = self._rc.linear_move(pose, ABS, False, self._linear_speed_mm_s)
+                ret = self._rc.linear_move(pose, ABS, False, speed_mm_s)
             if ret[0] == 0 and self._wait_pose_reached(tuple(pos_m)):
                 return True
             print(f"[jaka_arm] linear_move failed ({ret[0]}), falling back to IK",
@@ -344,7 +394,9 @@ class JakaDriver:
             print(f"[jaka_arm] no IK solution within limits for pose "
                   f"{[round(v, 2) for v in pose]}", flush=True)
             return False
-        return self.move_joints_rad([float(np.radians(a)) for a in solution])
+        return self.move_joints_rad(
+            [float(np.radians(a)) for a in solution], speed_scale=speed_scale
+        )
 
     # ---------- gripper commands ----------
 
@@ -371,16 +423,24 @@ class JakaDriver:
     # ---------- internals ----------
 
     def _wait_reached(self, target_rad: list[float]) -> bool:
-        """Poll joint feedback until MSE vs target drops below threshold."""
+        """Poll joint feedback until MSE vs target drops below threshold.
+
+        The pick-stack status check also requires every joint within 0.5 deg,
+        so the wait additionally caps the worst joint error at 0.4 deg.
+        """
         deadline = time.monotonic() + self._move_timeout_s
         while time.monotonic() < deadline:
             current = self.get_joint_positions_rad()
             if current is not None and len(current) == len(target_rad):
-                mse_deg2 = sum(
-                    (np.degrees(c) - np.degrees(t)) ** 2
+                errors_deg = [
+                    abs(np.degrees(c) - np.degrees(t))
                     for c, t in zip(current, target_rad, strict=True)
-                ) / len(target_rad)
-                if mse_deg2 <= self._reach_mse_threshold_deg2:
+                ]
+                mse_deg2 = sum(e * e for e in errors_deg) / len(errors_deg)
+                if (
+                    mse_deg2 <= self._reach_mse_threshold_deg2
+                    and max(errors_deg) <= 0.4
+                ):
                     return True
             time.sleep(0.05)
         print(f"[jaka_arm] wait_until_reached timeout ({self._move_timeout_s}s)",
@@ -394,7 +454,7 @@ class JakaDriver:
             if pose is not None:
                 pos = pose[0]
                 dist = sum((p - t) ** 2 for p, t in zip(pos, target_m, strict=True)) ** 0.5
-                if dist <= 0.002:  # 2 mm
+                if dist <= 0.001:  # 1 mm; the pick stack verifies at 1.5 mm
                     return True
             time.sleep(0.05)
         print(f"[jaka_arm] wait_pose_reached timeout ({self._move_timeout_s}s)",

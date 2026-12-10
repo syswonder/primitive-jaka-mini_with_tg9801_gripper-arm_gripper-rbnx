@@ -32,16 +32,25 @@ see config.spec.
 """
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
+import uuid
 
 from robonix_api import Primitive, Ok, Err
 from robonix_api.ros import RosBackend
+from robonix_api.tool import mcp_contract
 from geometry_msgs.msg import Pose
 from sensor_msgs.msg import JointState
 from gripper.msg import GripperState
 from gripper.srv import GetGripperInfo, Grip, Open
+from pick_pilot_mcp import Empty_Request, Empty_Response, Exchange_Request, Exchange_Response
+from gripper_mcp import (
+    GetGripperInfo_Request,
+    Grip_Request,
+    Open_Request,
+)
 
 from . import gripper_contract as gc
 from .driver import (
@@ -479,6 +488,342 @@ def _state_loop() -> None:
             end.orientation.x, end.orientation.y = quat[0], quat[1]
             end.orientation.z, end.orientation.w = quat[2], quat[3]
             provider.emit("robonix/primitive/arm/end_pose", end)
+
+
+# ---- standard pick-stack MCP contracts -------------------------------------
+# The services in the generic pick stack reach the arm through these MCP
+# tools. Poses use the controller's own base frame, published as "base".
+#
+# The provider runs on Python 3.10 (jkrc is a 3.10 extension). There,
+# robonix_api's shim annotates every MCP handler with typing.Any, which
+# FastMCP treats as "wrap the result under a 'result' key" because Any is not
+# a type before Python 3.11. Consumers read responses as a flat object with
+# top-level "ok", so register these tools unstructured explicitly.
+_MOTION_FRAME = "base"
+_MOTIONS: dict[str, dict] = {}
+_MOTIONS_LOCK = threading.Lock()
+_MOTIONS_MAX = 128
+
+
+def _register_mcp(contract_id: str):
+    """Register an MCP tool with unstructured output (see the note above)."""
+    def decorator(fn):
+        provider._ensure_mcp_app()
+        mcp_contract(
+            provider._mcp_app, contract_id=contract_id, structured_output=False
+        )(fn)
+        fn._robonix_description = (fn.__doc__ or "").strip()
+        provider._mcp_handlers.append(fn)
+        return fn
+    return decorator
+
+
+def _envelope(payload: dict) -> Empty_Response:
+    return Empty_Response(ok=True, message="", result_json=json.dumps(payload))
+
+
+def _error(message: str) -> Empty_Response:
+    return Empty_Response(ok=False, message=message, result_json="{}")
+
+
+def _exchange(ok: bool, message: str = "", payload: dict | None = None) -> Exchange_Response:
+    return Exchange_Response(
+        ok=ok,
+        message=message,
+        result_json=json.dumps(payload) if payload is not None else "{}",
+    )
+
+
+def _stationary(tolerance_rad: float = 0.002, window_s: float = 0.05) -> bool:
+    """Measured stillness: two joint samples, no motion beyond the tolerance."""
+    if _driver is None:
+        return False
+    first = _driver.get_joint_positions_rad()
+    time.sleep(window_s)
+    second = _driver.get_joint_positions_rad()
+    if first is None or second is None or len(first) != len(second):
+        return False
+    return max(abs(a - b) for a, b in zip(first, second, strict=True)) <= tolerance_rad
+
+
+def _arm_state_payload() -> dict:
+    if _driver is None:
+        raise RuntimeError("provider is not active")
+    joints = _driver.get_joint_positions_rad()
+    pose = _driver.get_tcp_pose()
+    if joints is None or pose is None:
+        raise RuntimeError("no arm feedback from the controller")
+    from scipy.spatial.transform import Rotation as R
+
+    position, rpy = pose
+    quaternion = R.from_euler("xyz", rpy).as_quat().tolist()
+    enabled = _driver.is_enabled()
+    return {
+        "pose": {
+            "frame_id": _MOTION_FRAME,
+            "position_m": [float(v) for v in position],
+            "quaternion_xyzw": [float(v) for v in quaternion],
+        },
+        "joints_rad": [float(v) for v in joints],
+        "stationary": _stationary(),
+        "enabled": enabled,
+        "ready": enabled and not _driver.motion_active,
+        "faults": [],
+    }
+
+
+def _combined_state_payload() -> dict:
+    """Union of arm and gripper state.
+
+    The MCP tool name is the contract's last segment, so arm/state_snapshot
+    and gripper/state_snapshot share one tool on this provider. Each caller
+    reads its own keys; a section is omitted when its feedback is unavailable.
+    """
+    payload: dict = {}
+    errors = []
+    try:
+        payload.update(_arm_state_payload())
+    except Exception as exc:  # noqa: BLE001
+        errors.append(str(exc))
+    if _driver is not None:
+        opening, device_state, acquired = _driver.get_gripper_measurement()
+        if acquired is not None and device_state is not None:
+            payload.update({
+                "holding": device_state in (gc.DEVICE_HOLDING, gc.DEVICE_SLIPPING),  #把state=3同样认为成功抓取
+                "moving": device_state == gc.DEVICE_MOVING,
+                "sampled_at_unix_s": time.time() - (time.monotonic() - acquired),
+                "opening_width_valid": opening is not None,
+                "opening_width_m": float(opening) if opening is not None else 0.0,
+            })
+            payload.setdefault("faults", [])
+        else:
+            errors.append("no gripper feedback yet")
+    if not payload:
+        raise RuntimeError("; ".join(errors) or "no feedback")
+    return payload
+
+
+def _record_motion(operation_id: str, state: str, message: str = "") -> None:
+    with _MOTIONS_LOCK:
+        _MOTIONS[operation_id] = {"state": state, "message": message}
+        while len(_MOTIONS) > _MOTIONS_MAX:
+            _MOTIONS.pop(next(iter(_MOTIONS)))
+
+
+def _motion_gate() -> None:
+    if _driver is None:
+        raise RuntimeError("provider is not active")
+    if not bool(_cfg.get("motion_enabled", False)):
+        raise RuntimeError("motion_enabled is false")
+
+
+def _pose_rpy(pose: dict) -> tuple[list[float], list[float]]:
+    from scipy.spatial.transform import Rotation as R
+
+    position = [float(v) for v in pose["position_m"]]
+    quaternion = [float(v) for v in pose["quaternion_xyzw"]]
+    rpy = R.from_quat(quaternion).as_euler("xyz")
+    return position, [float(v) for v in rpy]
+
+
+@_register_mcp("robonix/primitive/arm/state_snapshot")
+def arm_state_snapshot(msg: Empty_Request) -> Empty_Response:
+    """Measured arm pose, joints, readiness, faults and motion state."""
+    try:
+        return _envelope(_combined_state_payload())
+    except Exception as exc:  # noqa: BLE001
+        return _error(str(exc))
+
+
+@_register_mcp("robonix/primitive/arm/arm_capabilities")
+def arm_capabilities(msg: Empty_Request) -> Empty_Response:
+    """Static arm capabilities; poses use the native controller base frame."""
+    return _envelope({
+        "frame_id": _MOTION_FRAME,
+        "native_pose_move": True,
+        "native_linear_move": True,
+        "stop": True,
+        "ensure_enabled": True,
+        "execute_trajectory": False,
+    })
+
+
+@_register_mcp("robonix/primitive/arm/check_pose")
+def arm_check_pose(msg: Exchange_Request) -> Exchange_Response:
+    """Controller IK and joint-limit check for one target pose; no motion."""
+    try:
+        if _driver is None:
+            raise RuntimeError("provider is not active")
+        request = json.loads(msg.request_json)
+        position, rpy = _pose_rpy(request["pose"])
+        ok, reason = _driver.check_pose(position, rpy)
+        if not ok:
+            return _exchange(False, reason)
+        return _exchange(True, payload={"feasible": True})
+    except Exception as exc:  # noqa: BLE001
+        return _exchange(False, str(exc))
+
+
+@_register_mcp("robonix/primitive/arm/native_move_pose")
+def arm_native_move_pose(msg: Exchange_Request) -> Exchange_Response:
+    """Move the controller to an SI base-frame pose; returns a run_id."""
+    try:
+        _motion_gate()
+        request = json.loads(msg.request_json)
+        position, rpy = _pose_rpy(request["pose"])
+        path = str(request.get("path", "free"))
+        if path not in ("free", "linear"):
+            raise ValueError("path must be 'free' or 'linear'")
+        scale = min(max(float(request.get("speed_scale", 1.0)), 0.01), 1.0)
+        operation_id = uuid.uuid4().hex
+        try:
+            ok = _driver.move_pose(position, rpy, speed_scale=scale)
+        except Exception as exc:  # noqa: BLE001
+            _record_motion(operation_id, "FAILED", str(exc))
+            return _exchange(True, payload={"run_id": operation_id, "state": "FAILED"})
+        _record_motion(
+            operation_id,
+            "SUCCEEDED" if ok else "FAILED",
+            "" if ok else "measured arrival check failed",
+        )
+        return _exchange(
+            True,
+            payload={
+                "run_id": operation_id,
+                "state": "SUCCEEDED" if ok else "FAILED",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _exchange(False, str(exc))
+
+
+@_register_mcp("robonix/primitive/arm/native_move_joints")
+def arm_native_move_joints(msg: Exchange_Request) -> Exchange_Response:
+    """Move the controller to a joint target; returns a run_id."""
+    try:
+        _motion_gate()
+        request = json.loads(msg.request_json)
+        joints = [float(v) for v in request["joints_rad"]]
+        if len(joints) != JOINT_COUNT:
+            raise ValueError(f"expected {JOINT_COUNT} joint positions")
+        scale = min(max(float(request.get("speed_scale", 1.0)), 0.01), 1.0)
+        operation_id = uuid.uuid4().hex
+        try:
+            ok = _driver.move_joints_rad(joints, speed_scale=scale)
+        except Exception as exc:  # noqa: BLE001
+            _record_motion(operation_id, "FAILED", str(exc))
+            return _exchange(True, payload={"run_id": operation_id, "state": "FAILED"})
+        _record_motion(
+            operation_id,
+            "SUCCEEDED" if ok else "FAILED",
+            "" if ok else "measured arrival check failed",
+        )
+        return _exchange(
+            True,
+            payload={
+                "run_id": operation_id,
+                "state": "SUCCEEDED" if ok else "FAILED",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _exchange(False, str(exc))
+
+
+@_register_mcp("robonix/primitive/arm/native_motion_status")
+def arm_native_motion_status(msg: Exchange_Request) -> Exchange_Response:
+    """Read the terminal state of a previously started motion operation."""
+    try:
+        request = json.loads(msg.request_json)
+        key = str(request["operation_id"])
+        with _MOTIONS_LOCK:
+            operation = dict(_MOTIONS.get(key, {}))
+        if not operation:
+            return _exchange(True, payload={"state": "NOT_FOUND"})
+        return _exchange(True, payload=operation)
+    except Exception as exc:  # noqa: BLE001
+        return _exchange(False, str(exc))
+
+
+@_register_mcp("robonix/primitive/arm/stop_motion")
+def arm_stop_motion(msg: Empty_Request) -> Empty_Response:
+    """Abort controller motion and report measured stillness."""
+    if _driver is None:
+        return _error("provider is not active")
+    _driver.stop_motion()
+    return _envelope({"stopped": _stationary(tolerance_rad=0.003, window_s=0.1)})
+
+
+@_register_mcp("robonix/primitive/arm/ensure_enabled")
+def arm_ensure_enabled(msg: Empty_Request) -> Empty_Response:
+    """Enable a disabled controller once and report the measured state."""
+    if _driver is None:
+        return _error("provider is not active")
+    if not _driver.is_enabled() and not _driver.enable_once():
+        return _error("the controller rejected the enable request")
+    return _envelope({
+        "enabled": _driver.is_enabled(),
+        "ready": _driver.is_enabled() and not _driver.motion_active,
+        "faults": [],
+    })
+
+
+# ---- standard gripper MCP contracts ----------------------------------------
+# Same contract ids that the ROS 2 services below already serve; the pick
+# stack resolves them over MCP.
+@_register_mcp("robonix/primitive/gripper/state_snapshot")
+def gripper_state_snapshot(msg: Empty_Request) -> Empty_Response:
+    """On-demand measured jaw opening, holding state and motion state."""
+    try:
+        return _envelope(_combined_state_payload())
+    except Exception as exc:  # noqa: BLE001
+        return _error(str(exc))
+
+
+@_register_mcp("robonix/primitive/gripper/info")
+def gripper_info(msg: GetGripperInfo_Request) -> dict:
+    """Static gripper metadata: width range and supported command forms."""
+    from types import SimpleNamespace
+
+    response = SimpleNamespace()
+    _on_gripper_info(msg, response)
+    return {
+        "ok": response.ok,
+        "message": response.message,
+        "grip_effort_configurable": response.grip_effort_configurable,
+        "move_speed_configurable": response.move_speed_configurable,
+        "grip_speed_configurable": response.grip_speed_configurable,
+        "open_speed_configurable": response.open_speed_configurable,
+        "opening_width_range_valid": response.opening_width_range_valid,
+        "min_opening_width_m": response.min_opening_width_m,
+        "max_opening_width_m": response.max_opening_width_m,
+        "gripping_force_range_valid": response.gripping_force_range_valid,
+        "min_gripping_force_n": response.min_gripping_force_n,
+        "max_gripping_force_n": response.max_gripping_force_n,
+        "grip_with_expected_object_width_supported":
+            response.grip_with_expected_object_width_supported,
+        "grip_without_expected_object_width_supported":
+            response.grip_without_expected_object_width_supported,
+    }
+
+
+@_register_mcp("robonix/primitive/gripper/grip")
+def gripper_grip(msg: Grip_Request) -> dict:
+    """Close adaptively; observe gripper/state for contact and measured opening."""
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(ok=False, message="")
+    _on_gripper_grip(msg, response)
+    return {"ok": response.ok, "message": response.message}
+
+
+@_register_mcp("robonix/primitive/gripper/open")
+def gripper_open(msg: Open_Request) -> dict:
+    """Open to the configured endpoint; observe gripper/state."""
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(ok=False, message="")
+    _on_gripper_open(msg, response)
+    return {"ok": response.ok, "message": response.message}
 
 
 if __name__ == "__main__":
