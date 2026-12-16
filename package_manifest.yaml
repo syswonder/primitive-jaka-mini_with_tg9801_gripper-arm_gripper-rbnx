@@ -62,13 +62,13 @@ capabilities:
     transport: mcp
     path: capabilities/primitive/gripper/state_snapshot.v1.toml
   - name: robonix/primitive/gripper/info
-    transport: mcp
+    transport: [ros2, mcp]
     path: capabilities/primitive/gripper/info.v1.toml
   - name: robonix/primitive/gripper/grip
-    transport: mcp
+    transport: [ros2, mcp]
     path: capabilities/primitive/gripper/grip.v1.toml
   - name: robonix/primitive/gripper/open
-    transport: mcp
+    transport: [ros2, mcp]
     path: capabilities/primitive/gripper/open.v1.toml
 
 depends: []
