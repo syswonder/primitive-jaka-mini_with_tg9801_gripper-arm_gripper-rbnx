@@ -1,0 +1,7 @@
+float64 relative_speed
+float64 relative_effort
+bool expected_object_width_valid
+float64 expected_object_width_m
+---
+bool ok
+string message

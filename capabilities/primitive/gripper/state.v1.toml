@@ -1,0 +1,10 @@
+# Local definition of the standard gripper feedback stream contract.
+[contract]
+id = "robonix/primitive/gripper/state"
+version = "1"
+kind = "primitive"
+idl = "gripper/msg/GripperState.msg"
+description = "Measured jaw opening, holding state and jaw motion."
+
+[mode]
+type = "topic_out"

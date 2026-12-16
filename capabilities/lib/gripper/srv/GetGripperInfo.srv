@@ -1,0 +1,15 @@
+---
+bool ok
+string message
+bool grip_effort_configurable
+bool move_speed_configurable
+bool grip_speed_configurable
+bool open_speed_configurable
+bool opening_width_range_valid
+float64 min_opening_width_m
+float64 max_opening_width_m
+bool gripping_force_range_valid
+float64 min_gripping_force_n
+float64 max_gripping_force_n
+bool grip_with_expected_object_width_supported
+bool grip_without_expected_object_width_supported

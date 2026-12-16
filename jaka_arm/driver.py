@@ -90,6 +90,12 @@ class JakaDriver:
         self._motion_lock = threading.Lock()
         self._motion_depth = 0
         self._connected = False
+        # Serializes full motion sequences (issue + wait for arrival) across
+        # the ROS command worker and the MCP motion tools. Reentrant because
+        # move_pose falls back to move_joints_rad in the same thread.
+        self._motion_exec_lock = threading.RLock()
+        # Set by stop_motion() so an in-flight wait loop returns promptly.
+        self._abort_event = threading.Event()
 
     def _begin_motion(self) -> None:
         with self._motion_lock:
@@ -170,12 +176,103 @@ class JakaDriver:
                 self._gripper_open_m_mono = None
 
     def stop_motion(self) -> None:
+        self._abort_event.set()
         with self._lock:
             if self._connected:
                 try:
                     self._rc.motion_abort()
                 except Exception as exc:  # noqa: BLE001
                     print(f"[jaka_arm] motion_abort failed: {exc}", flush=True)
+
+    def get_robot_status(self) -> tuple[bool | None, list[str]]:
+        """Query the controller's live enable/fault state.
+
+        Returns ``(enabled, faults)``; ``enabled`` is None when the status
+        query itself failed, so callers can tell "disabled" from "unknown".
+        Never uses a cached acknowledgement from enable_robot().
+        """
+        with self._lock:
+            if not self._connected or self._rc is None:
+                return False, []
+            try:
+                ret = self._rc.get_robot_status()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[jaka_arm] get_robot_status failed: {exc}", flush=True)
+                return None, ["controller status query failed"]
+            if not ret or ret[0] != 0:
+                code = ret[0] if ret else None
+                print(f"[jaka_arm] get_robot_status error {code}", flush=True)
+                return None, ["controller status query failed"]
+            status = ret[1]
+
+            enabled = None
+            faults: list[str] = []
+            if isinstance(status, dict):
+                for key in ("enabled", "enable", "is_enabled", "enable_state"):
+                    if key in status:
+                        enabled = bool(status[key])
+                        break
+                err = status.get("errcode",
+                                 status.get("err_code",
+                                            status.get("error_code", 0)))
+                if err:
+                    faults.append(f"controller error code {err}")
+                if status.get("protective_stop"):
+                    faults.append("protective stop")
+                if status.get("emergency_stop") or status.get("isInEstop"):
+                    faults.append("emergency stop")
+            elif isinstance(status, (list, tuple)) and len(status) >= 4:
+                # jkrc returns RobotStatus fields positionally:
+                # [errcode, inpos, powered_on, enabled, rapidrate,
+                #  protective_stop, emergency_stop, ...].
+                if status[0]:
+                    faults.append(f"controller error code {status[0]}")
+                enabled = bool(status[3])
+                if len(status) > 5 and status[5]:
+                    faults.append("protective stop")
+                if len(status) > 6 and status[6]:
+                    faults.append("emergency stop")
+
+            estop_fn = getattr(self._rc, "is_in_estop", None)
+            if estop_fn is not None:
+                try:
+                    estop = estop_fn()
+                    if (estop and estop[0] == 0 and len(estop) > 1
+                            and estop[1] and "emergency stop" not in faults):
+                        faults.append("emergency stop")
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if enabled is None:
+            faults.append("controller enabled state unavailable")
+        return enabled, faults
+
+    def is_enabled(self) -> bool | None:
+        """Measured controller enable state (None if unreadable)."""
+        enabled, _ = self.get_robot_status()
+        return enabled
+
+    def enable_once(self) -> bool:
+        """Issue one enable request and report its acknowledgement."""
+        with self._lock:
+            if not self._connected or self._rc is None:
+                return False
+            ret = self._rc.enable_robot()
+            return bool(ret and ret[0] == 0)
+
+    def check_pose(self, pos_m: list[float], rpy_rad: list[float]) -> tuple[bool, str]:
+        """Controller IK + limit check; never moves. Returns (ok, reason)."""
+        if len(pos_m) != 3 or len(rpy_rad) != 3:
+            return False, "pose must be [x, y, z] metres and [rx, ry, rz] radians"
+        if not all(np.isfinite([*pos_m, *rpy_rad])):
+            return False, "pose must be finite"
+        joints = self.get_joint_positions_rad()
+        if joints is None:
+            return False, "no joint feedback from the controller"
+        pose_mm_rpy = [pos_m[0] * 1000, pos_m[1] * 1000, pos_m[2] * 1000, *rpy_rad]
+        if self._solve_ik_deg(pose_mm_rpy, joints) is None:
+            return False, "no IK solution inside the joint limits"
+        return True, ""
 
     # ---------- feedback ----------
 
@@ -227,6 +324,11 @@ class JakaDriver:
         instant.
         """
         return self._acquire_gripper()
+
+    def get_gripper_measurement(self):
+        """Cached (opening_m, device_state, acquired_monotonic) without I/O."""
+        with self._gripper_state_lock:
+            return self._gripper_open_m, self._gripper_state, self._gripper_open_m_mono
 
     def _acquire_gripper(self):
         """Read opening + device state, cache both, return the round result.
@@ -282,11 +384,12 @@ class JakaDriver:
             for a, (lo, hi) in zip(angles_rad, JOINT_LIMITS_DEG, strict=True)
         )
 
-    def move_joints_rad(self, positions_rad: list[float]) -> bool:
+    def move_joints_rad(self, positions_rad: list[float], speed_scale: float = 1.0) -> bool:
         """Start a joint move (non-blocking SDK call) and wait until reached.
 
         State reads keep flowing between polls, so Soma's freshness window is
-        not held up by a long blocking SDK call.
+        not held up by a long blocking SDK call. `speed_scale` is the caller's
+        0..1 fraction of the configured joint speed.
         """
         if len(positions_rad) != JOINT_COUNT:
             raise ValueError(f"expected {JOINT_COUNT} joint positions")
@@ -296,55 +399,103 @@ class JakaDriver:
             print(f"[jaka_arm] joint target out of limits: "
                   f"{[round(np.degrees(a), 1) for a in positions_rad]}", flush=True)
             return False
-        self._begin_motion()
-        try:
-            with self._lock:
-                if not self._connected:
-                    return False
-                ret = self._rc.joint_move(positions_rad, ABS, False,
-                                          self._joint_speed_rad_s)
-                if ret[0] != 0:
-                    print(f"[jaka_arm] joint_move error {ret[0]}", flush=True)
-                    return False
-            return self._wait_reached(positions_rad)
-        finally:
-            self._end_motion()
+        speed = max(self._joint_speed_rad_s * min(max(speed_scale, 0.01), 1.0), 0.01)
+        with self._motion_exec_lock:
+            if not self.motion_active:
+                self._abort_event.clear()
+            self._begin_motion()
+            try:
+                with self._lock:
+                    if not self._connected:
+                        return False
+                    if self._abort_event.is_set():
+                        return False
+                    ret = self._rc.joint_move(positions_rad, ABS, False, speed)
+                    if ret[0] != 0:
+                        print(f"[jaka_arm] joint_move error {ret[0]}", flush=True)
+                        return False
+                return self._wait_reached(positions_rad)
+            finally:
+                self._end_motion()
 
-    def move_pose(self, pos_m: list[float], rpy_rad: list[float]) -> bool:
-        """Cartesian move; on linear failure or singular start, fall back to
-        controller-side IK plus a joint move (AIIT hybrid strategy)."""
-        self._begin_motion()
-        try:
-            return self._move_pose_inner(pos_m, rpy_rad)
-        finally:
-            self._end_motion()
+    def move_pose(
+        self,
+        pos_m: list[float],
+        rpy_rad: list[float],
+        speed_scale: float = 1.0,
+        path: str | None = None,
+    ) -> bool:
+        """Cartesian move.
 
-    def _move_pose_inner(self, pos_m: list[float], rpy_rad: list[float]) -> bool:
+        ``path`` selects the motion semantics:
+          * ``None``     - legacy hybrid: linear_move first, fall back to IK
+          * ``"free"``   - controller IK plus a joint-space move (no linear)
+          * ``"linear"`` - strict Cartesian linear_move, no IK fallback
+
+        ``speed_scale`` is the caller's 0..1 fraction of the configured speed.
+        """
+        if path not in (None, "free", "linear"):
+            raise ValueError(f"unsupported path {path!r}")
+        with self._motion_exec_lock:
+            if not self.motion_active:
+                self._abort_event.clear()
+            self._begin_motion()
+            try:
+                return self._move_pose_inner(pos_m, rpy_rad, speed_scale, path)
+            finally:
+                self._end_motion()
+
+    def _move_pose_inner(
+        self,
+        pos_m: list[float],
+        rpy_rad: list[float],
+        speed_scale: float = 1.0,
+        path: str | None = None,
+    ) -> bool:
         pose = [pos_m[0] * 1000, pos_m[1] * 1000, pos_m[2] * 1000, *rpy_rad]
+        speed_mm_s = max(
+            self._linear_speed_mm_s * min(max(speed_scale, 0.01), 1.0), 1.0
+        )
 
         joints = self.get_joint_positions_rad()
         if joints is None:
             return False
-        j5_deg = np.degrees(joints[4])
-        near_singular = abs(j5_deg) < SINGULAR_J5_EPS_DEG or abs(j5_deg) > (
-            JOINT_LIMITS_DEG[4][1] - SINGULAR_J5_EPS_DEG
-        )
-        if not near_singular:
-            with self._lock:
-                if not self._connected:
+        if path != "free":
+            j5_deg = np.degrees(joints[4])
+            near_singular = abs(j5_deg) < SINGULAR_J5_EPS_DEG or abs(j5_deg) > (
+                JOINT_LIMITS_DEG[4][1] - SINGULAR_J5_EPS_DEG
+            )
+            if near_singular:
+                if path == "linear":
+                    print("[jaka_arm] linear path rejected: j5 near singularity "
+                          "or limit", flush=True)
                     return False
-                ret = self._rc.linear_move(pose, ABS, False, self._linear_speed_mm_s)
-            if ret[0] == 0 and self._wait_pose_reached(tuple(pos_m)):
-                return True
-            print(f"[jaka_arm] linear_move failed ({ret[0]}), falling back to IK",
-                  flush=True)
+            else:
+                with self._lock:
+                    if not self._connected:
+                        return False
+                    if self._abort_event.is_set():
+                        return False
+                    ret = self._rc.linear_move(pose, ABS, False, speed_mm_s)
+                if ret[0] == 0 and self._wait_pose_reached(tuple(pos_m)):
+                    return True
+                if self._abort_event.is_set():
+                    return False
+                if path == "linear":
+                    print(f"[jaka_arm] linear_move failed ({ret[0]}) on linear path",
+                          flush=True)
+                    return False
+                print(f"[jaka_arm] linear_move failed ({ret[0]}), falling back to IK",
+                      flush=True)
 
         solution = self._solve_ik_deg(pose, joints)
         if solution is None:
             print(f"[jaka_arm] no IK solution within limits for pose "
                   f"{[round(v, 2) for v in pose]}", flush=True)
             return False
-        return self.move_joints_rad([float(np.radians(a)) for a in solution])
+        return self.move_joints_rad(
+            [float(np.radians(a)) for a in solution], speed_scale=speed_scale
+        )
 
     # ---------- gripper commands ----------
 
@@ -371,16 +522,27 @@ class JakaDriver:
     # ---------- internals ----------
 
     def _wait_reached(self, target_rad: list[float]) -> bool:
-        """Poll joint feedback until MSE vs target drops below threshold."""
+        """Poll joint feedback until MSE vs target drops below threshold.
+
+        The pick-stack status check also requires every joint within 0.5 deg,
+        so the wait additionally caps the worst joint error at 0.4 deg.
+        """
         deadline = time.monotonic() + self._move_timeout_s
         while time.monotonic() < deadline:
+            if self._abort_event.is_set():
+                print("[jaka_arm] wait_until_reached aborted", flush=True)
+                return False
             current = self.get_joint_positions_rad()
             if current is not None and len(current) == len(target_rad):
-                mse_deg2 = sum(
-                    (np.degrees(c) - np.degrees(t)) ** 2
+                errors_deg = [
+                    abs(np.degrees(c) - np.degrees(t))
                     for c, t in zip(current, target_rad, strict=True)
-                ) / len(target_rad)
-                if mse_deg2 <= self._reach_mse_threshold_deg2:
+                ]
+                mse_deg2 = sum(e * e for e in errors_deg) / len(errors_deg)
+                if (
+                    mse_deg2 <= self._reach_mse_threshold_deg2
+                    and max(errors_deg) <= 0.4
+                ):
                     return True
             time.sleep(0.05)
         print(f"[jaka_arm] wait_until_reached timeout ({self._move_timeout_s}s)",
@@ -390,11 +552,14 @@ class JakaDriver:
     def _wait_pose_reached(self, target_m: tuple[float, float, float]) -> bool:
         deadline = time.monotonic() + self._move_timeout_s
         while time.monotonic() < deadline:
+            if self._abort_event.is_set():
+                print("[jaka_arm] wait_pose_reached aborted", flush=True)
+                return False
             pose = self.get_tcp_pose()
             if pose is not None:
                 pos = pose[0]
                 dist = sum((p - t) ** 2 for p, t in zip(pos, target_m, strict=True)) ** 0.5
-                if dist <= 0.002:  # 2 mm
+                if dist <= 0.001:  # 1 mm; the pick stack verifies at 1.5 mm
                     return True
             time.sleep(0.05)
         print(f"[jaka_arm] wait_pose_reached timeout ({self._move_timeout_s}s)",
