@@ -27,7 +27,7 @@ pick stack.
 | `robonix/primitive/arm/state_snapshot` | measured pose, joints, readiness, faults and motion state |
 | `robonix/primitive/arm/arm_capabilities` | static capabilities; poses use the controller base frame (`base`) |
 | `robonix/primitive/arm/check_pose` | controller IK + joint-limit check, no motion |
-| `robonix/primitive/arm/native_move_pose` | synchronous Cartesian move (`free` / `linear`); returns `{run_id, state}` |
+| `robonix/primitive/arm/native_move_pose` | synchronous Cartesian move (`free` = IK + joint move, `linear` = strict linear, no IK fallback); returns `{run_id, state}` |
 | `robonix/primitive/arm/native_move_joints` | synchronous joint move; returns `{run_id, state}` |
 | `robonix/primitive/arm/native_motion_status` | terminal state of a stored `run_id` |
 | `robonix/primitive/arm/stop_motion` | abort + measured stillness |

@@ -61,9 +61,11 @@ from .driver import (
     GRIPPER_STROKE_M,
 )
 
-# One provider owns both families (arm/* and gripper/*), so the namespace is
-# their common parent rather than `robonix/primitive/arm`.
-provider = Primitive(id="jaka_arm", namespace="robonix/primitive")
+# The lifecycle driver contract is resolved as `<namespace>/driver`, so the
+# namespace must be the arm contract prefix (robonix/primitive/arm/driver).
+# The gripper contracts are declared with their explicit contract IDs; the
+# namespace mismatch is advisory only.
+provider = Primitive(id="jaka_arm", namespace="robonix/primitive/arm")
 
 ALL_JOINT_NAMES = JOINT_NAMES + [GRIPPER_JOINT_NAME]
 
@@ -557,7 +559,7 @@ def _arm_state_payload() -> dict:
 
     position, rpy = pose
     quaternion = R.from_euler("xyz", rpy).as_quat().tolist()
-    enabled = _driver.is_enabled()
+    enabled, faults = _driver.get_robot_status()
     return {
         "pose": {
             "frame_id": _MOTION_FRAME,
@@ -567,8 +569,8 @@ def _arm_state_payload() -> dict:
         "joints_rad": [float(v) for v in joints],
         "stationary": _stationary(),
         "enabled": enabled,
-        "ready": enabled and not _driver.motion_active,
-        "faults": [],
+        "ready": enabled is True and not _driver.motion_active,
+        "faults": faults,
     }
 
 
@@ -589,7 +591,7 @@ def _combined_state_payload() -> dict:
         opening, device_state, acquired = _driver.get_gripper_measurement()
         if acquired is not None and device_state is not None:
             payload.update({
-                "holding": device_state in (gc.DEVICE_HOLDING, gc.DEVICE_SLIPPING),  #把state=3同样认为成功抓取
+                "holding": device_state == gc.DEVICE_HOLDING,
                 "moving": device_state == gc.DEVICE_MOVING,
                 "sampled_at_unix_s": time.time() - (time.monotonic() - acquired),
                 "opening_width_valid": opening is not None,
@@ -677,7 +679,7 @@ def arm_native_move_pose(msg: Exchange_Request) -> Exchange_Response:
         scale = min(max(float(request.get("speed_scale", 1.0)), 0.01), 1.0)
         operation_id = uuid.uuid4().hex
         try:
-            ok = _driver.move_pose(position, rpy, speed_scale=scale)
+            ok = _driver.move_pose(position, rpy, speed_scale=scale, path=path)
         except Exception as exc:  # noqa: BLE001
             _record_motion(operation_id, "FAILED", str(exc))
             return _exchange(True, payload={"run_id": operation_id, "state": "FAILED"})
@@ -758,12 +760,22 @@ def arm_ensure_enabled(msg: Empty_Request) -> Empty_Response:
     """Enable a disabled controller once and report the measured state."""
     if _driver is None:
         return _error("provider is not active")
-    if not _driver.is_enabled() and not _driver.enable_once():
-        return _error("the controller rejected the enable request")
+    enabled, faults = _driver.get_robot_status()
+    if enabled is None:
+        return _error("; ".join(faults) or "cannot read controller status")
+    if not enabled:
+        if not _driver.enable_once():
+            return _error("the controller rejected the enable request")
+        enabled, faults = _driver.get_robot_status()
+        if enabled is None:
+            return _error("enable sent but controller status unavailable: "
+                          + "; ".join(faults))
+        if not enabled:
+            return _error("the controller did not report enabled after enable")
     return _envelope({
-        "enabled": _driver.is_enabled(),
-        "ready": _driver.is_enabled() and not _driver.motion_active,
-        "faults": [],
+        "enabled": enabled,
+        "ready": enabled and not _driver.motion_active,
+        "faults": faults,
     })
 
 

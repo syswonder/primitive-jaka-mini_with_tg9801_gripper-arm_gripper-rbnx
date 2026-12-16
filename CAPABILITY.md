@@ -52,7 +52,7 @@ vendor code. Poses are SI, in the controller base frame, reported as `base`.
 | `robonix/primitive/arm/state_snapshot` | `pose`, `joints_rad`, `stationary`, `enabled`, `ready`, `faults` |
 | `robonix/primitive/arm/arm_capabilities` | `frame_id`, `native_pose_move`, `native_linear_move`, `stop`, `ensure_enabled`, `execute_trajectory` |
 | `robonix/primitive/arm/check_pose` | request `{pose}`; controller IK + joint limits, no motion |
-| `robonix/primitive/arm/native_move_pose` | request `{pose, path, speed_scale}`; returns `{run_id, state}` |
+| `robonix/primitive/arm/native_move_pose` | request `{pose, path, speed_scale}`; `free` = IK + joint move, `linear` = strict Cartesian (no IK fallback); returns `{run_id, state}` |
 | `robonix/primitive/arm/native_move_joints` | request `{joints_rad, speed_scale}`; returns `{run_id, state}` |
 | `robonix/primitive/arm/native_motion_status` | request `{operation_id}`; returns `{state, message}` |
 | `robonix/primitive/arm/stop_motion` | returns `{stopped}` after `motion_abort` + measured stillness |
