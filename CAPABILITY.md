@@ -38,6 +38,7 @@ end RS485 channel. Provider ID is the deploy instance `name` (default
 | `robonix/primitive/arm/pos_command` | in | `/jaka/pos_command` | IK on provider: linear move, falls back to controller IK + joint move |
 | `robonix/primitive/gripper/state` | out | `/jaka/gripper/state` | `GripperState`; one message per acquisition round (~0.3 Hz) |
 | `robonix/primitive/gripper/state_snapshot` | rpc (MCP) | — | on-demand cached round; same measurements as `gripper/state` |
+| `robonix/primitive/gripper/get_state` | rpc (gRPC) | — | `GetGripperState`; one measured `GripperState` plus faults |
 | `robonix/primitive/gripper/info` | rpc | `/jaka/gripper/info` | `GetGripperInfo`; static metadata; also served over MCP |
 | `robonix/primitive/gripper/grip` | rpc | `/jaka/gripper/grip` | `Grip`; adaptive close; also served over MCP |
 | `robonix/primitive/gripper/open` | rpc | `/jaka/gripper/open` | `Open`; drive to the open endpoint; also served over MCP |
@@ -57,6 +58,16 @@ vendor code. Poses are SI, in the controller base frame, reported as `base`.
 | `robonix/primitive/arm/native_motion_status` | request `{operation_id}`; returns `{state, message}` |
 | `robonix/primitive/arm/stop_motion` | returns `{stopped}` after `motion_abort` + measured stillness |
 | `robonix/primitive/arm/ensure_enabled` | one `enable_robot` request; returns measured enabled/ready |
+
+The newer generic manipulation service uses the standard arm gRPC RPCs:
+`arm/info`, `arm/get_state` (measured pose, joints, drive/fault/motion state
+and acquisition time), `arm/solve_ik`, `arm/enable`, `arm/stop`,
+`arm/move_pose` (+ `status`/`cancel`) and `arm/move_joints`
+(+ `status`/`cancel`). The provider advertises only the operations it
+implements; `CONTROLLER_PTP` and `CARTESIAN_LINEAR` are the supported path
+types, and `enable_policy` is `REQUIRED`. Move calls return a `run_id`
+immediately and complete asynchronously; status reports terminal state only
+after the measured controller arrival and fresh gripper feedback.
 
 Moves are executed synchronously inside the MCP call: the run is complete when
 `native_move_*` returns, and `native_motion_status` reports the stored terminal

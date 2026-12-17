@@ -52,6 +52,40 @@ capabilities:
   - name: robonix/primitive/arm/ensure_enabled
     transport: mcp
     path: capabilities/primitive/arm/ensure_enabled.v1.toml
+  # Standard arm RPCs consumed by newer manipulation services.
+  - name: robonix/primitive/arm/info
+    transport: grpc
+    path: capabilities/primitive/arm/info.v1.toml
+  - name: robonix/primitive/arm/get_state
+    transport: grpc
+    path: capabilities/primitive/arm/get_state.v1.toml
+  - name: robonix/primitive/arm/stop
+    transport: grpc
+    path: capabilities/primitive/arm/stop.v1.toml
+  - name: robonix/primitive/arm/enable
+    transport: grpc
+    path: capabilities/primitive/arm/enable.v1.toml
+  - name: robonix/primitive/arm/solve_ik
+    transport: grpc
+    path: capabilities/primitive/arm/solve_ik.v1.toml
+  - name: robonix/primitive/arm/move_pose
+    transport: grpc
+    path: capabilities/primitive/arm/move_pose.v1.toml
+  - name: robonix/primitive/arm/move_pose/status
+    transport: grpc
+    path: capabilities/primitive/arm/move_pose/status.v1.toml
+  - name: robonix/primitive/arm/move_pose/cancel
+    transport: grpc
+    path: capabilities/primitive/arm/move_pose/cancel.v1.toml
+  - name: robonix/primitive/arm/move_joints
+    transport: grpc
+    path: capabilities/primitive/arm/move_joints.v1.toml
+  - name: robonix/primitive/arm/move_joints/status
+    transport: grpc
+    path: capabilities/primitive/arm/move_joints/status.v1.toml
+  - name: robonix/primitive/arm/move_joints/cancel
+    transport: grpc
+    path: capabilities/primitive/arm/move_joints/cancel.v1.toml
   # Standard gripper contracts. move/stop are deliberately absent: the TG-9801
   # has no verified absolute-width command and no halt command. info/grip/open
   # are served both as ROS 2 services (legacy) and as MCP tools (pick stack).
@@ -61,6 +95,9 @@ capabilities:
   - name: robonix/primitive/gripper/state_snapshot
     transport: mcp
     path: capabilities/primitive/gripper/state_snapshot.v1.toml
+  - name: robonix/primitive/gripper/get_state
+    transport: grpc
+    path: capabilities/primitive/gripper/get_state.v1.toml
   - name: robonix/primitive/gripper/info
     transport: [ros2, mcp]
     path: capabilities/primitive/gripper/info.v1.toml

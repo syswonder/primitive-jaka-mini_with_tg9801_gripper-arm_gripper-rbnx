@@ -274,6 +274,23 @@ class JakaDriver:
             return False, "no IK solution inside the joint limits"
         return True, ""
 
+    def solve_ik_rad(
+        self, pos_m: list[float], rpy_rad: list[float]
+    ) -> list[float] | None:
+        """Return controller IK joints in radians without commanding motion."""
+        if len(pos_m) != 3 or len(rpy_rad) != 3:
+            return None
+        if not all(np.isfinite([*pos_m, *rpy_rad])):
+            return None
+        joints = self.get_joint_positions_rad()
+        if joints is None:
+            return None
+        pose_mm_rpy = [pos_m[0] * 1000, pos_m[1] * 1000, pos_m[2] * 1000, *rpy_rad]
+        solution = self._solve_ik_deg(pose_mm_rpy, joints)
+        if solution is None:
+            return None
+        return [float(np.radians(a)) for a in solution]
+
     # ---------- feedback ----------
 
     def get_joint_positions_rad(self) -> list[float] | None:
