@@ -64,7 +64,7 @@ REG = {
     "force_fx": 0x0000,        # 三维力 Fx(有符号int16)
     "force_fy": 0x0001,        # Fy
     "force_fz": 0x0002,        # Fz
-    "state": 0x0006,           # 夹持状态 0空闲/1运动/2夹稳/3打滑
+    "state": 0x0006,           # 夹持状态 0空闲/1运动/2夹稳/3判断滑动(检测到滑动自动加力)
     "hardness": 0x0007,        # 硬度
     "position": 0x0008,        # 位置
     "current": 0x0009,         # 电流(mA)

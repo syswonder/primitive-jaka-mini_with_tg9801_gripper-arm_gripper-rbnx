@@ -41,7 +41,8 @@ Moves are executed synchronously inside the MCP call: the run is complete
 when `native_move_*` returns, and `native_motion_status` reports the stored
 terminal state. The two `state_snapshot` contracts share one MCP tool name:
 it returns the union of arm and gripper fields, so either consumer reads its
-own keys; `holding` is true for the device's holding **or** slipping state.
+own keys; `holding` is true for the device's holding **or** slip-monitoring
+state.
 
 `gripper/move` and `gripper/stop` are deliberately not declared — the
 TG-9801 has neither a verified absolute-width command nor a halt command.

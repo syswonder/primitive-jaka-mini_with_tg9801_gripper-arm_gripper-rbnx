@@ -52,15 +52,22 @@ class TestValidateOpen(unittest.TestCase):
 
 
 class TestDeviceStateMapping(unittest.TestCase):
-    """Register 0x0006: 0 idle / 1 moving / 2 holding / 3 slipping."""
+    """Register 0x0006: 0 idle / 1 moving / 2 holding / 3 slip-monitoring."""
 
     def test_grasp_state(self):
         self.assertEqual(gc.grasp_state(0), gc.GRASP_NOT_HOLDING)
         self.assertEqual(gc.grasp_state(1), gc.GRASP_NOT_HOLDING)
         self.assertEqual(gc.grasp_state(2), gc.GRASP_HOLDING)
-        self.assertEqual(gc.grasp_state(3), gc.GRASP_SLIPPING)
+        # 3 is the gripper's anti-slip monitoring state, not a confirmed slip.
+        self.assertEqual(gc.grasp_state(3), gc.GRASP_HOLDING)
         self.assertEqual(gc.grasp_state(None), gc.GRASP_UNKNOWN)
         self.assertEqual(gc.grasp_state(9), gc.GRASP_UNKNOWN)
+
+    def test_is_holding(self):
+        self.assertTrue(gc.is_holding(2))
+        self.assertTrue(gc.is_holding(3))
+        for state in (0, 1, None, 9):
+            self.assertFalse(gc.is_holding(state))
 
     def test_motion_state(self):
         self.assertEqual(gc.motion_state(1), gc.MOTION_MOVING)

@@ -19,9 +19,10 @@ What the device can and cannot do drives the declared capabilities:
   only the adaptive form is accepted.
 
 The holding-state register (0x0006) reports 0 idle / 1 moving / 2 holding /
-3 slipping, which is exactly the observation GraspState and MotionState ask
-for: both are read from the device, never inferred from jaw travel or from
-the result of a command.
+3 slip-monitoring (anti-slip detection, auto force increase). 2 and 3 both
+establish contact and map to HOLDING; 3 is not a confirmed slip. Both
+GraspState and MotionState are read from the device, never inferred from jaw
+travel or from the result of a command.
 """
 from __future__ import annotations
 
@@ -49,13 +50,13 @@ SPEED_MAX = 1500
 DEVICE_IDLE = 0
 DEVICE_MOVING = 1
 DEVICE_HOLDING = 2
-DEVICE_SLIPPING = 3
+DEVICE_SLIP_MONITORING = 3  # gripping with slip detection / auto force boost
 
 # ---- GripperState enums -----------------------------------------------------
 GRASP_UNKNOWN = 0
 GRASP_NOT_HOLDING = 1
 GRASP_HOLDING = 2
-GRASP_SLIPPING = 3
+GRASP_SLIPPING = 3  # standard contract enum; TG-9801 does not emit it
 
 MOTION_UNKNOWN = 0
 MOTION_MOVING = 1
@@ -106,20 +107,27 @@ def validate_open(relative_speed: float) -> str | None:
     return _check_relative("relative_speed", relative_speed)
 
 
+def is_holding(device_state: int | None) -> bool:
+    """True when the device reports an established grip (2 or 3)."""
+    if device_state is None:
+        return False
+    return int(device_state) in (DEVICE_HOLDING, DEVICE_SLIP_MONITORING)
+
+
 def grasp_state(device_state: int | None) -> int:
     """Map the holding-state register onto ``GraspState``.
 
-    2 (夹稳) is the only value that establishes contact; 3 (打滑) is a contact
-    that is slipping; 0 (空闲) and 1 (运动中) confirm no established grip.
+    2 (夹稳) and 3 (判断滑动/抗滑监测) both establish contact and map to
+    HOLDING; 3 is the gripper's anti-slip monitoring state, not a confirmed
+    slip, so SLIPPING is never emitted for TG-9801. 0 (空闲) and 1 (运动中)
+    confirm no established grip.
     Anything else - including a failed read - is UNKNOWN, never guessed.
     """
     if device_state is None:
         return GRASP_UNKNOWN
     state = int(device_state)
-    if state == DEVICE_HOLDING:
+    if state in (DEVICE_HOLDING, DEVICE_SLIP_MONITORING):
         return GRASP_HOLDING
-    if state == DEVICE_SLIPPING:
-        return GRASP_SLIPPING
     if state in (DEVICE_IDLE, DEVICE_MOVING):
         return GRASP_NOT_HOLDING
     return GRASP_UNKNOWN
@@ -137,6 +145,6 @@ def motion_state(device_state: int | None) -> int:
     state = int(device_state)
     if state == DEVICE_MOVING:
         return MOTION_MOVING
-    if state in (DEVICE_IDLE, DEVICE_HOLDING, DEVICE_SLIPPING):
+    if state in (DEVICE_IDLE, DEVICE_HOLDING, DEVICE_SLIP_MONITORING):
         return MOTION_STOPPED
     return MOTION_UNKNOWN

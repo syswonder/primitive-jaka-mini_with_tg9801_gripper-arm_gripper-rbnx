@@ -336,9 +336,9 @@ class JakaDriver:
         the provider is not connected. ``opening_m`` is None when that register
         could not be read - the contract then wants ``opening_width_valid``
         false rather than the last value. ``device_state`` is the raw holding
-        state (0 idle / 1 moving / 2 holding / 3 slipping; None on a failed
-        read). The monotonic stamp is the start of this round, not the publish
-        instant.
+        state (0 idle / 1 moving / 2 holding / 3 slip-monitoring; None on a
+        failed read). The monotonic stamp is the start of this round, not the
+        publish instant.
         """
         return self._acquire_gripper()
 

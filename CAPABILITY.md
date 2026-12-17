@@ -109,10 +109,12 @@ advertising them would promise semantics the device cannot deliver.
   `opening_width_valid=false` when that register could not be read - the
   last value is never republished as if it were fresh.
 - `grasp_state` and `motion_state` both come from the device holding-state
-  register (0x0006): 0 idle, 1 moving, 2 holding, 3 slipping. Only 2 becomes
-  `HOLDING`; 3 is `SLIPPING`; 0 and 1 are `NOT_HOLDING`. A failed read is
-  `UNKNOWN` for both, never inferred from jaw travel or from a command that
-  was accepted.
+  register (0x0006): 0 idle, 1 moving, 2 holding (夹稳), 3 slip-monitoring
+  (判断滑动, anti-slip detection with automatic force increase). 2 and 3
+  establish contact and map to `HOLDING`; 0 and 1 are `NOT_HOLDING`. The
+  standard `SLIPPING` value is never emitted for TG-9801 because state 3 does
+  not confirm that the object is slipping. A failed read is `UNKNOWN` for
+  both, never inferred from jaw travel or from a command that was accepted.
 - Measured on this controller (2026-11-12): an empty `grip` reports 1
   (moving) for as long as the firmware keeps the closing force applied, even
   after the jaws reach the stop; `open` returns it to 0 (stopped). Use

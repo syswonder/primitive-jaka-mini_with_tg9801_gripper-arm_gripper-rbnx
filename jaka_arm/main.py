@@ -626,7 +626,7 @@ def _combined_state_payload() -> dict:
         opening, device_state, acquired = _driver.get_gripper_measurement()
         if acquired is not None and device_state is not None:
             payload.update({
-                "holding": device_state == gc.DEVICE_HOLDING,
+                "holding": gc.is_holding(device_state),
                 "moving": device_state == gc.DEVICE_MOVING,
                 "sampled_at_unix_s": time.time() - (time.monotonic() - acquired),
                 "opening_width_valid": opening is not None,
