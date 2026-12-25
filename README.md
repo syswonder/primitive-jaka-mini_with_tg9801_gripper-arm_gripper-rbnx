@@ -1,3 +1,15 @@
+> [!IMPORTANT]
+> **Archived / Migrated to Monorepo**: This repository has been migrated into [`syswonder/robonix`](https://github.com/syswonder/robonix/tree/dev) (`dev` branch) and is frozen for archival. All future development, bug fixes, and issues are tracked in the monorepo.
+>
+> - **New location**: [`primitives/arm/jaka_mini/`](https://github.com/syswonder/robonix/tree/dev/primitives/arm/jaka_mini/) (JAKA Mini arm), [`primitives/gripper/tg9801/`](https://github.com/syswonder/robonix/tree/dev/primitives/gripper/tg9801/) (TG-9801 gripper)
+> - **Merged PR(s)**: [#463](https://github.com/syswonder/robonix/pull/463) (`57e323eb66`, jaka_mini arm), [#464](https://github.com/syswonder/robonix/pull/464) (`84c76a4b75`, tg9801 gripper), [#483](https://github.com/syswonder/robonix/pull/483) (`b945bcb766`, Lumi ext-IO split from `lumi` branch)
+> - **Last standalone version**: `main` @ `1202f5ec55`, `lumi` @ `c6f9fc115f`
+> - **Notes**: Both `main` and `lumi` branches have been split and merged into `primitives/arm/jaka_mini/` and `primitives/gripper/tg9801/` in the monorepo.
+>
+> **How to switch**:
+> 1. Clone or pull `syswonder/robonix` (`dev` branch) and export `ROBONIX_SOURCE_PATH="$(pwd -P)"`.
+> 2. In your `robonix_manifest.yaml`, replace the `url`/`branch` entry for this repository with `path: ${ROBONIX_SOURCE_PATH}/primitives/arm/jaka_mini` (and the companion split primitive directory above as needed).
+
 # primitive-jaka-mini_with_tg9801_gripper-arm_gripper-rbnx — JAKA arm primitive
 
 Robonix arm primitive for the fixed-base **JAKA Mini** 6-DOF arm with a
